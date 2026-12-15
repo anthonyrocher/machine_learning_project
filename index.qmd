@@ -1,0 +1,913 @@
+---
+title: "Predicting Disease Groups from Symptoms"
+subtitle: "Machine Learning Project: feature selection and classification"
+author:
+  - Anthony Rocher
+  - Maël Vanesse
+date: 2025-12-01
+date-format: "MMMM YYYY"   # shown as "December 2025"
+abstract: |
+  We predict the medical category of a disease from the symptoms a patient reports.
+  The 773 diseases of the dataset are first grouped into 14 categories. We then
+  compare three feature selection methods (variance threshold, Lasso, recursive
+  feature elimination) and four classifiers (decision tree, k-nearest neighbours,
+  bagging, boosting) with 5-fold cross-validation. Lasso selection combined with
+  bagging trees gives the best result, with about 90% accuracy.
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    code-copy: true
+    code-overflow: wrap
+    highlight-style: github
+    anchor-sections: true
+    smooth-scroll: true
+execute:
+  enabled: false   # do not start a Jupyter kernel when rendering
+  eval: false      # show the code only; results come from the saved .pkl files
+  warning: false
+  message: false
+---
+
+## Introduction
+
+### Problem
+
+A patient usually knows their symptoms, not their disease. Our goal is to go from a
+list of symptoms to a likely **disease group** (for example *respiratory* or
+*cardiovascular*). This is a **multi-class classification** problem.
+
+### Approach
+
+The project follows a standard machine learning pipeline:
+
+1. **Data**: load the dataset and explore it.
+2. **Pre-processing**: group the 773 diseases into 14 categories and encode them as numbers.
+3. **Feature selection**: reduce the 377 symptoms with three different methods.
+4. **Modelling**: train four classifiers and evaluate them with 5-fold cross-validation.
+5. **Results**: compare every pair of feature selection method and model.
+
+A last section applies the best model: a search bar that suggests a
+disease group from a free-text description of symptoms.
+
+### Setup
+
+All libraries used in the report are imported once here.
+
+```{python}
+#| label: setup
+
+# Data handling
+import re
+import time
+import joblib
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Feature selection
+from sklearn.feature_selection import RFE, VarianceThreshold
+from sklearn.linear_model import LassoCV
+
+# Models
+from sklearn.ensemble import BaggingClassifier, GradientBoostingClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+
+# Evaluation
+from sklearn.metrics import (classification_report, confusion_matrix,
+                             f1_score, precision_score, recall_score)
+from sklearn.model_selection import KFold, train_test_split
+
+SEED = 42  # one seed for the whole report, for reproducibility
+np.random.seed(SEED)
+```
+
+## Data
+
+### Source
+
+We use the [Disease-Symptom dataset](https://www.kaggle.com/datasets/dhivyeshrk/diseases-and-symptoms-dataset)
+from Kaggle (World Bank licence).
+
+- **246,945 rows**: each row is one patient record.
+- **378 columns**: the disease name, then **377 symptoms**.
+- Each symptom is a **binary variable**: 1 if the patient has it, 0 otherwise.
+- There are **773 distinct diseases**.
+
+```{python}
+#| label: load-data
+
+df = pd.read_csv("Final_Augmented_dataset_Diseases_and_Symptoms.csv")
+df.head()
+```
+
+### First look
+
+We check the size of the table, the column types and basic statistics.
+
+```{python}
+#| label: data-overview
+
+print(f"Shape: {df.shape}")
+print(df.dtypes.value_counts())  # count of columns per type
+df.describe()
+```
+
+We then look at how many records each disease has.
+
+```{python}
+#| label: disease-counts
+
+disease_counts = df["diseases"].value_counts()
+
+print(f"Number of distinct diseases: {disease_counts.size}")
+print("\nMost frequent diseases:")
+print(disease_counts.head(10))
+print("\nLeast frequent diseases:")
+print(disease_counts.tail(10))
+```
+
+::: {.callout-tip title="Takeaway"}
+Some diseases have many records, others only a few. With 773 classes and such an
+uneven distribution, predicting the exact disease would be very hard. This
+motivates grouping the diseases into broader categories.
+:::
+
+## Pre-processing
+
+### Grouping diseases into categories
+
+We map each disease to one of 14 medical categories using **keyword rules**: if
+the disease name contains a keyword of a category, it belongs to that category.
+Rules are checked in order, so the first match wins. Diseases that match no rule
+go to `other`.
+
+::: {.callout-note title="Use of AI"}
+We are not medical experts, so we used an AI assistant to draft the keyword lists.
+We reviewed the result and kept the same rule-based logic as seen in class.
+:::
+
+```{python}
+#| label: group-diseases
+#| code-fold: true
+#| code-summary: "Show the keyword rules"
+
+# Ordered mapping: category -> keywords. The first matching category wins.
+DISEASE_GROUPS = {
+    "cardiovascular": [
+        "heart", "coronary", "hypertension", "cardiomyopathy", "aortic", "stroke",
+        "ischemia", "atrial", "valve", "arrhythmia", "thrombosis", "embolism",
+        "angina", "arterial", "vascular"],
+    "respiratory": [
+        "asthma", "copd", "emphysema", "pulmonary", "bronchiolitis", "respiratory",
+        "pneumonia", "bronchitis", "breath", "lung", "tracheal", "laryngeal",
+        "pleural", "pneumothorax"],
+    "metabolic_endocrine": [
+        "diabetes", "thyroid", "obesity", "metabolic", "hypoglycemia",
+        "hyperglycemia", "parathyroid", "pituitary", "adrenal", "hormone",
+        "cushing", "graves", "hashimoto"],
+    "neurological_psych": [
+        "depression", "anxiety", "parkinson", "dementia", "adhd", "migraine",
+        "epilepsy", "neuropathy", "stroke", "disorder", "bipolar", "schizophrenia",
+        "psychotic", "panic", "ptsd", "traumatic", "stress", "mental",
+        "neurological", "brain", "alzheimer", "huntington", "als", "sclerosis",
+        "palsy", "nerve"],
+    "digestive_hepatic": [
+        "liver", "gastro", "pancreatitis", "esophagus", "stomach", "intestinal",
+        "ulcer", "nash", "hepatitis", "crohn", "colitis", "ibs", "diverticular",
+        "cirrhosis", "cholecyst", "bile", "bowel"],
+    "renal_urological": [
+        "kidney", "renal", "urethral", "bladder", "prostate", "urine", "urinary",
+        "urologic", "uric", "urea"],
+    "infectious": [
+        "infection", "viral", "bacterial", "fungal", "dengue", "hiv", "malaria",
+        "tuberculosis", "meningitis", "sepsis", "pneumonia", "hepatitis", "herpes",
+        "gonorrhea", "chlamydia", "syphilis", "lyme", "fever", "cold", "flu",
+        "wart", "lice", "scabies"],
+    "musculoskeletal": [
+        "fracture", "injury", "arthritis", "osteoporosis", "spine", "knee",
+        "shoulder", "ankle", "foot", "hip", "bone", "cartilage", "tendon",
+        "ligament", "muscle", "sprain", "strain", "dislocation", "bursitis",
+        "carpal tunnel"],
+    "dermatological": [
+        "skin", "dermatitis", "eczema", "psoriasis", "rash", "acne", "wound",
+        "burn", "ulcer", "sore", "wart", "fungal", "abscess", "cyst", "mole",
+        "lesion", "blister", "impetigo"],
+    "oncology": [
+        "cancer", "tumor", "carcinoma", "lymphoma", "sarcoma", "leukemia",
+        "malignant", "ependymoma", "meningioma", "adenoma", "polyp"],
+    "gynecological_obstetric": [
+        "pregnancy", "uterine", "ovarian", "endometriosis", "fibroids",
+        "menopause", "vagina", "placenta", "cervix", "womb", "female",
+        "gynecolog", "obstetric", "natal", "abortion", "ectopic", "preeclamp"],
+    "ophthalmology_audiology": [
+        "eye", "glaucoma", "retina", "vision", "hearing", "tinnitus", "otitis",
+        "ocular", "conjunctivitis", "cataract", "cornea", "optic", "visual",
+        "deaf", "ear", "auditory"],
+    "hematological_immunological": [
+        "anemia", "bleeding", "coagulation", "immunodeficiency", "leukemia",
+        "lymphoma", "sickle", "hemophil", "thrombocyt", "polycyth"],
+}
+
+
+def group_disease(disease: str) -> str:
+    """Return the category of a disease, or 'other' if no keyword matches."""
+    disease = disease.lower()
+    for group, keywords in DISEASE_GROUPS.items():
+        if any(keyword in disease for keyword in keywords):
+            return group
+    return "other"
+
+
+df["group diseases"] = df["diseases"].apply(group_disease)
+```
+
+### Encoding the target
+
+Classifiers need a numeric target. We give each category an integer from 0 to 13
+and store it in a new column, `Response`.
+
+```{python}
+#| label: encode-target
+
+# 14 categories in a fixed order, e.g. "respiratory" -> 1
+GROUP_NAMES = list(DISEASE_GROUPS) + ["other"]
+GROUP_TO_INT = {name: i for i, name in enumerate(GROUP_NAMES)}
+
+df["Response"] = df["group diseases"].map(GROUP_TO_INT)
+
+# Columns that describe the target; every other column is a symptom
+TARGET_COLS = ["diseases", "group diseases", "Response"]
+symptom_columns = [col for col in df.columns if col not in TARGET_COLS]
+```
+
+### Class balance
+
+We count the records in each category.
+
+```{python}
+#| label: class-balance
+
+group_counts = df["group diseases"].value_counts().sort_values()
+
+fig, ax = plt.subplots(figsize=(8, 5))
+ax.barh(group_counts.index, group_counts.values, color="#257de0", height=0.7)
+ax.set(title="Number of records per disease group", xlabel="Records")
+ax.spines[["top", "right"]].set_visible(False)
+ax.grid(axis="x", alpha=0.3)
+plt.tight_layout()
+plt.show()
+```
+
+::: {.callout-tip title="Takeaway"}
+The dataset is **imbalanced**: `other` is by far the largest group. A model can get
+a good overall score while doing poorly on small groups. This is why we also report
+**macro** and **weighted** metrics later.
+:::
+
+## Feature selection
+
+We start from 377 symptoms. Many of them are rare, which adds noise and computing
+time. We test three ways to keep only the useful ones.
+
+| Method | Idea | Symptoms kept |
+|:--|:--|--:|
+| 1. Variance threshold | Remove symptoms that almost never vary | 146 |
+| 2. Lasso | Keep symptoms with a non-zero Lasso coefficient for at least one group | 316 |
+| 3. Recursive feature elimination (RFE) | Remove the least important symptom, one at a time | 146 |
+
+: Summary of the three feature selection methods {.striped}
+
+### Method 1: variance threshold
+
+For a binary variable, the variance is $p(1-p)$, where $p$ is the share of patients
+who have the symptom. A threshold of **0.01** removes symptoms present in less than
+about 1% (or more than 99%) of the records. This value is common in the literature;
+testing other thresholds would be a good follow-up.
+
+```{python}
+#| label: method1-variance
+
+X = df[symptom_columns]
+
+selector = VarianceThreshold(threshold=0.01)
+selector.fit(X)
+
+selected_features = X.columns[selector.get_support()].tolist()
+removed_features = X.columns[~selector.get_support()].tolist()
+
+print(f"Symptoms before: {len(symptom_columns)}")
+print(f"Symptoms kept:   {len(selected_features)}")
+print(f"Symptoms removed: {len(removed_features)}")
+print(f"Examples of removed symptoms: {removed_features[:10]}")
+```
+
+We store the reduced dataset as `df_method1`.
+
+```{python}
+#| label: method1-dataset
+
+df_method1 = df[TARGET_COLS + selected_features].copy()
+
+print(f"df_method1 shape: {df_method1.shape}")
+df_method1.sample(5, random_state=SEED)
+```
+
+### Method 2: Lasso
+
+Lasso is a linear regression with a penalty that pushes small coefficients to
+exactly zero. We use it in a **one-vs-rest** way:
+
+1. For each disease group, the target is 1 for that group and 0 otherwise.
+2. We fit a Lasso model; the regularisation strength is chosen by 5-fold cross-validation (`LassoCV`).
+3. We keep the symptoms with a non-zero coefficient.
+
+The final set is the **union** of the symptoms kept for each group.
+
+::: {.callout-warning title="Long run time"}
+This step takes a long time: one cross-validated Lasso per disease group, on almost
+250,000 rows. The result is saved to a CSV file so it does not need to run again.
+:::
+
+::: {.callout-note title="Use of AI"}
+This code was written with the help of an AI assistant. We removed several of its
+suggestions and can explain every line that remains.
+:::
+
+```{python}
+#| label: method2-lasso
+
+X_lasso = df[symptom_columns]
+COEF_THRESHOLD = 1e-5  # coefficients below this are treated as zero
+
+lasso_models = {}
+important_symptoms_per_group = {}
+all_important_symptoms = set()
+
+for group in GROUP_NAMES:
+    # One-vs-rest target: 1 for this group, 0 for the others
+    y = (df["group diseases"] == group).astype(int)
+
+    # Stratified split keeps the same share of positives in train and test
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_lasso, y, test_size=0.2, random_state=SEED, stratify=y)
+
+    lasso = LassoCV(
+        cv=5,                           # 5-fold CV to choose alpha
+        alphas=np.logspace(-4, 1, 30),  # 30 candidate penalties
+        max_iter=5000,
+        random_state=SEED,
+        n_jobs=-1,                      # use all CPU cores
+    )
+    lasso.fit(X_train, y_train)
+
+    # Keep symptoms with a non-zero coefficient
+    kept = X_lasso.columns[np.abs(lasso.coef_) > COEF_THRESHOLD].tolist()
+    lasso_models[group] = lasso
+    important_symptoms_per_group[group] = kept
+    all_important_symptoms.update(kept)
+
+    # Show the 5 strongest symptoms for this group
+    print(f"\n{group}: {y.sum()} records, {len(kept)} symptoms kept")
+    for idx in np.argsort(np.abs(lasso.coef_))[::-1][:5]:
+        if abs(lasso.coef_[idx]) > COEF_THRESHOLD:
+            print(f"  {X_lasso.columns[idx]}: {lasso.coef_[idx]:+.4f}")
+```
+
+We build `df_method2` from the union of kept symptoms and save it.
+
+```{python}
+#| label: method2-dataset
+
+lasso_features = sorted(all_important_symptoms)
+df_method2 = df[TARGET_COLS + lasso_features].copy()
+
+print(f"df_method2 shape: {df_method2.shape}")
+print(f"Symptoms removed: {len(symptom_columns) - len(lasso_features)}")
+
+# Save to avoid re-running Lasso
+df_method2.to_csv("dataset_reduit_lasso.csv", index=False)
+```
+
+### Method 3: recursive feature elimination
+
+RFE fits a model, ranks the symptoms by importance, removes the weakest one, and
+repeats until the target number is reached. We use a decision tree as the ranking
+model and keep **146 symptoms**, the same number as Method 1, so the two methods
+can be compared fairly.
+
+```{python}
+#| label: method3-rfe
+
+X = df[symptom_columns].to_numpy()
+Y = df["Response"].to_numpy()
+
+# A shallow tree is fast and gives feature importances for the ranking
+estimator = DecisionTreeClassifier(max_depth=10, random_state=SEED)
+
+# Remove one symptom per iteration until 146 remain
+selector = RFE(estimator, n_features_to_select=146, step=1)
+selector.fit(X, Y)
+
+rfe_features = [col for col, keep in zip(symptom_columns, selector.support_)
+                if keep]
+df_method3 = df[TARGET_COLS + rfe_features].copy()
+
+print(f"Symptoms kept: {len(rfe_features)}")
+print(f"Examples: {rfe_features[:10]}")
+print(f"df_method3 shape: {df_method3.shape}")
+```
+
+## Modelling
+
+### Evaluation protocol
+
+We use **5-fold cross-validation**: the data is split into 5 parts, each part is
+used once as the test set, and the scores are averaged.
+
+The target is a category, not a quantity. An error between group 9 and group 1 is
+no worse than an error between group 9 and group 8, so the mean squared error makes
+no sense here. We use classification metrics instead:
+
+| Metric | Definition | Question it answers |
+|:--|:--|:--|
+| Confusion matrix | Table of true labels against predicted labels | Which groups are confused with each other? |
+| Accuracy | Share of correct predictions (trace of the confusion matrix) | How often is the model right? |
+| Precision | $TP / (TP + FP)$ | When the model predicts a group, how often is it right? |
+| Recall | $TP / (TP + FN)$ | Of all records of a group, how many are found? |
+| F1-score | $2 \cdot \frac{precision \cdot recall}{precision + recall}$ | Balance between precision and recall |
+
+: Evaluation metrics ($TP$: true positives, $FP$: false positives, $FN$: false negatives) {.striped}
+
+With 14 groups, precision, recall and F1 are computed for each group, then averaged:
+
+- **Macro average**: every group counts the same. Small groups weigh as much as large ones.
+- **Weighted average**: each group counts in proportion to its size.
+
+### Models
+
+We compare four classifiers, as in exercise S4 of the course.
+
+| Model | Short description |
+|:--|:--|
+| Decision tree (CART) | Splits the data with simple yes/no rules on symptoms |
+| k-nearest neighbours (kNN) | Predicts the most common group among the 5 closest records |
+| Bagging trees | Averages many trees, each trained on a random sample of the data |
+| Boosting trees | Trains trees one after another, each correcting the previous ones |
+
+```{python}
+#| label: models
+
+# Each value returns a NEW model, so every fold starts fresh
+MODELS = {
+    "Decision Trees (CART)": DecisionTreeClassifier,
+    "k Nearest Neighbors (kNN)": lambda: KNeighborsClassifier(
+        n_neighbors=5, n_jobs=-1),
+    "Bagging Trees": BaggingClassifier,
+    # Light settings to limit run time
+    "Boosting Trees": lambda: GradientBoostingClassifier(
+        max_depth=3, learning_rate=0.1, n_estimators=50),
+}
+
+# Boosting is too slow here (about 1,000 s per fold): used for Method 1 only
+FAST_MODELS = {name: make for name, make in MODELS.items()
+               if name != "Boosting Trees"}
+```
+
+### Helper functions
+
+The same cross-validation loop runs for each feature selection method, so we wrap
+it in one function. A second function prints a short summary.
+
+```{python}
+#| label: cv-helpers
+#| code-fold: true
+#| code-summary: "Show the cross-validation function"
+
+def get_xy(data: pd.DataFrame):
+    """Split a dataset into symptoms X and target Y (numpy arrays)."""
+    X = data.drop(columns=TARGET_COLS, errors="ignore").to_numpy()
+    Y = data["Response"].to_numpy()
+    return X, Y
+
+
+def cross_validate_models(data, models, k=5, weighted=False):
+    """
+    Run k-fold cross-validation for each model.
+
+    Returns a dict: model name -> confusion matrices, mean confusion matrix,
+    and macro-averaged precision, recall and F1. If `weighted` is True,
+    weighted averages are added too.
+    """
+    X, Y = get_xy(data)
+    labels = np.unique(Y)
+    kf = KFold(n_splits=k, shuffle=True, random_state=SEED)
+    results = {}
+
+    for name, make_model in models.items():
+        print(f"\n=== {name} ===")
+        cms, precision, recall, f1 = [], [], [], []
+        w_precision, w_recall, w_f1 = [], [], []
+
+        for fold, (train_idx, test_idx) in enumerate(kf.split(X), start=1):
+            start = time.time()
+
+            model = make_model()  # fresh model for each fold
+            model.fit(X[train_idx], Y[train_idx])
+            y_true, y_pred = Y[test_idx], model.predict(X[test_idx])
+
+            # Macro metrics: every group counts the same
+            cms.append(confusion_matrix(y_true, y_pred, labels=labels))
+            macro = dict(average="macro", zero_division=1)
+            precision.append(precision_score(y_true, y_pred, **macro))
+            recall.append(recall_score(y_true, y_pred, **macro))
+            f1.append(f1_score(y_true, y_pred, **macro))
+
+            # Weighted metrics: groups count in proportion to their size
+            if weighted:
+                report = classification_report(
+                    y_true, y_pred, output_dict=True, zero_division=1)
+                w_precision.append(report["weighted avg"]["precision"])
+                w_recall.append(report["weighted avg"]["recall"])
+                w_f1.append(report["weighted avg"]["f1-score"])
+
+            print(f"  Fold {fold}/{k} | {time.time() - start:.1f}s | "
+                  f"P={precision[-1]:.3f}  R={recall[-1]:.3f}  F1={f1[-1]:.3f}")
+
+        results[name] = {
+            "Confusion Matrices": cms,
+            "Mean CM": np.mean(cms, axis=0),
+            "Average Precision": np.mean(precision),
+            "Average Recall": np.mean(recall),
+            "Average F1 score": np.mean(f1),
+        }
+        if weighted:
+            results[name].update({
+                "Weighted avg Precision": np.mean(w_precision),
+                "Weighted avg Recall": np.mean(w_recall),
+                "Weighted avg F1score": np.mean(w_f1),
+            })
+
+    return results
+
+
+def print_summary(results):
+    """Print the averaged metrics of each model."""
+    for name, m in results.items():
+        line = (f"{name:<28} P={m['Average Precision']:.4f}  "
+                f"R={m['Average Recall']:.4f}  F1={m['Average F1 score']:.4f}")
+        if "Weighted avg F1score" in m:
+            line += f"  | weighted F1={m['Weighted avg F1score']:.4f}"
+        print(line)
+```
+
+We also need a function to draw confusion matrices. Each row is shown in
+percent, so a cell reads as "share of the true group predicted as this group".
+
+```{python}
+#| label: plot-helpers
+#| code-fold: true
+#| code-summary: "Show the plotting functions"
+
+def plot_cm(ax, mean_cm, title):
+    """Draw one confusion matrix (row percentages) on a given axis."""
+    # Row percentages: each row sums to 100%
+    percent = mean_cm / mean_cm.sum(axis=1, keepdims=True) * 100
+    image = ax.imshow(percent, cmap="Blues", vmin=0, vmax=100)
+
+    # Write the value in each cell; white text on dark cells
+    for i in range(percent.shape[0]):
+        for j in range(percent.shape[1]):
+            color = "white" if percent[i, j] > 50 else "black"
+            ax.text(j, i, f"{percent[i, j]:.0f}", ha="center", va="center",
+                    fontsize=7, color=color)
+
+    ticks = range(len(GROUP_NAMES))
+    ax.set_xticks(ticks, GROUP_NAMES, rotation=90, fontsize=8)
+    ax.set_yticks(ticks, GROUP_NAMES, fontsize=8)
+    ax.set(xlabel="Predicted group", ylabel="True group", title=title)
+    return image
+
+
+def plot_cm_grid(results, suptitle):
+    """Draw the confusion matrices of all models side by side."""
+    n = len(results)
+    fig, axes = plt.subplots(1, n, figsize=(7 * n, 7), squeeze=False)
+    for ax, (name, metrics) in zip(axes[0], results.items()):
+        image = plot_cm(ax, metrics["Mean CM"], name)
+    fig.colorbar(image, ax=axes[0], label="Share of true group (%)", shrink=0.7)
+    fig.suptitle(suptitle, fontsize=14, fontweight="bold")
+    plt.show()
+```
+
+## Results
+
+::: {.callout-warning title="Run time"}
+Cross-validation is slow on this dataset. kNN takes about 360 s per fold and
+boosting about 1,000 s per fold. We kept the full sample to stay representative,
+and saved every result to a `.pkl` file.
+:::
+
+### Method 1: variance threshold
+
+We first evaluate all four models.
+
+```{python}
+#| label: cv-method1
+
+results_method1 = cross_validate_models(df_method1, MODELS)
+print_summary(results_method1)
+joblib.dump(results_method1, "results_method1.pkl")
+```
+
+```{python}
+#| label: cm-method1
+
+plot_cm_grid(results_method1,
+             "Method 1 (variance threshold): mean confusion matrices")
+```
+
+Decision trees, kNN and bagging classify most groups well. Boosting is clearly
+behind, mainly because of its low recall. In every model, `other` is the most
+confused group. This was expected: it mixes very different diseases.
+
+Because the dataset is imbalanced, we run Method 1 again and add **weighted**
+metrics for the three remaining models.
+
+```{python}
+#| label: cv-method1-weighted
+
+results_method1_w = cross_validate_models(df_method1, FAST_MODELS, weighted=True)
+print_summary(results_method1_w)
+joblib.dump(results_method1_w, "results_method1_w.pkl")
+```
+
+Weighted and macro scores are close. Bagging trees and decision trees remain the
+best, with a small advantage for bagging.
+
+### Method 2: Lasso
+
+Same evaluation, on the symptoms selected by Lasso.
+
+```{python}
+#| label: cv-method2
+
+results_method2 = cross_validate_models(df_method2, FAST_MODELS)
+print_summary(results_method2)
+joblib.dump(results_method2, "results_method2.pkl")
+```
+
+```{python}
+#| label: cm-method2
+
+plot_cm_grid(results_method2, "Method 2 (Lasso): mean confusion matrices")
+```
+
+### Method 3: recursive feature elimination
+
+Same evaluation, on the symptoms selected by RFE.
+
+```{python}
+#| label: cv-method3
+
+results_method3 = cross_validate_models(df_method3, FAST_MODELS)
+print_summary(results_method3)
+joblib.dump(results_method3, "results_method3.pkl")
+```
+
+```{python}
+#| label: cm-method3
+
+plot_cm_grid(results_method3, "Method 3 (RFE): mean confusion matrices")
+```
+
+Bagging and decision trees are again the best models here, but all scores are
+lower than with Method 1.
+
+### Comparison
+
+The saved results are loaded from disk, so this section does not need to re-run
+the cross-validation.
+
+```{python}
+#| label: load-results
+
+try:
+    results = {
+        "Method 1: Variance threshold": joblib.load("results_method1.pkl"),
+        "Method 2: Lasso": joblib.load("results_method2.pkl"),
+        "Method 3: RFE": joblib.load("results_method3.pkl"),
+    }
+    results_method1_w = joblib.load("results_method1_w.pkl")
+    print("Results loaded.")
+except FileNotFoundError:
+    print("Result files not found: run the cross-validation cells first.")
+```
+
+We compare the methods with **accuracy**, the share of correct predictions. It is
+the trace of the confusion matrix divided by its total.
+
+```{python}
+#| label: accuracy-function
+
+def accuracy(mean_cm):
+    """Share of correct predictions, in percent (diagonal / total)."""
+    return np.trace(mean_cm) / mean_cm.sum() * 100
+```
+
+```{python}
+#| label: comparison-plot
+
+models_to_compare = list(FAST_MODELS)  # Boosting was only run with Method 1
+colors = ["#257de0", "#f47230", "#00b894"]
+bar_width = 0.26
+x = np.arange(len(models_to_compare))
+
+fig, ax = plt.subplots(figsize=(10, 6))
+for i, (method, res) in enumerate(results.items()):
+    scores = [accuracy(res[model]["Mean CM"]) for model in models_to_compare]
+    bars = ax.bar(x + (i - 1) * bar_width, scores, bar_width * 0.92,
+                  label=method, color=colors[i])
+    # Write the value on top of each bar
+    ax.bar_label(bars, fmt="%.1f", fontsize=9, padding=2)
+
+ax.set_xticks(x, models_to_compare)
+ax.set(ylabel="Accuracy (%)", ylim=(0, 100),
+       title="Accuracy by model and feature selection method")
+ax.spines[["top", "right"]].set_visible(False)
+ax.grid(axis="y", alpha=0.3)
+ax.legend(frameon=False, loc="lower right")
+plt.tight_layout()
+plt.show()
+```
+
+The table below gathers the values stored in the saved `.pkl` files.
+
+| Feature selection | Symptoms | Model | Accuracy | Macro precision | Macro recall | Macro F1 |
+|:--|--:|:--|--:|--:|--:|--:|
+| Variance threshold | 146 | Decision tree | 84.1% | 0.831 | 0.827 | 0.829 |
+| | | kNN | 80.6% | 0.785 | 0.794 | 0.789 |
+| | | Bagging | 84.7% | 0.844 | 0.827 | 0.836 |
+| | | Boosting | 69.2% | 0.831 | 0.594 | 0.677 |
+| Lasso | 316 | Decision tree | 88.5% | 0.876 | 0.888 | 0.882 |
+| | | kNN | 89.1% | 0.890 | 0.891 | 0.890 |
+| | | **Bagging** | **89.7%** | **0.898** | **0.894** | **0.896** |
+| RFE | 146 | Decision tree | 70.0% | 0.782 | 0.581 | 0.630 |
+| | | kNN | 58.9% | 0.601 | 0.529 | 0.546 |
+| | | Bagging | 70.0% | 0.791 | 0.577 | 0.629 |
+
+: Cross-validated results (5 folds). Best result in bold. {.striped .hover}
+
+With weighted averages (Method 1 only), F1 reaches 0.841 for the decision tree,
+0.806 for kNN and 0.846 for bagging, very close to the macro scores.
+
+## Discussion
+
+::: {.callout-tip title="Key findings"}
+- **Lasso gives the best results** for every model, with bagging trees at about 90% accuracy.
+- **Bagging trees is the most reliable model**: first or tied first with every feature set.
+- **RFE performs worst**, even with the same number of symptoms as Method 1.
+:::
+
+**Why Lasso wins.** It keeps more symptoms (316 against 146), and it chooses them
+for each group separately. Symptoms that matter for only one small group are kept.
+
+**Why RFE is weak.** A likely reason: it ranks symptoms with a single shallow tree.
+Such a tree uses only a few symptoms, so most of the others get an importance of
+zero and their ranking is almost arbitrary.
+
+**Limitations.**
+
+- The `other` group mixes unrelated diseases and is hard to predict for every model.
+- The disease groups come from keyword rules, not from medical expertise.
+- Lasso selection uses most of the data before cross-validation, which may make its
+  scores slightly optimistic.
+- Only one variance threshold (0.01) and one RFE size (146) were tested.
+
+## Application: a symptom search bar
+
+In the end, we want to tell a user which kind of disease their symptoms point to.
+The idea is a search bar: the user describes their symptoms in plain text, and the
+best model suggests the most likely disease groups.
+
+The search works in four steps:
+
+1. **Train** the best model (bagging trees on the Lasso symptoms) on the full dataset.
+2. **Find** the known symptom names in the user's text.
+3. **Encode** them as a 0/1 row, like one record of the dataset.
+4. **Predict** the probability of each disease group and show the top ones.
+
+::: {.callout-note title="Static page"}
+Like the rest of the report, this code is shown but not run in the HTML page.
+Run it in Python (or in a notebook) to try the search.
+:::
+
+### Final model
+
+We train bagging trees on all the records, with the symptoms kept by Lasso
+(Method 2), the best combination found above.
+
+```{python}
+#| label: search-final-model
+
+X_final, Y_final = get_xy(df_method2)
+
+final_model = BaggingClassifier(random_state=SEED, n_jobs=-1)
+final_model.fit(X_final, Y_final)
+
+# Symptom names, in the same order as the model's input columns
+model_symptoms = df_method2.drop(columns=TARGET_COLS).columns.tolist()
+```
+
+### Search functions
+
+`extract_symptoms` looks for each symptom name in the text. Longer names are
+checked first, so *painful menstruation* is not also counted as *menstruation*.
+`search` puts everything together and prints the result.
+
+```{python}
+#| label: search-functions
+
+def extract_symptoms(text, symptoms):
+    """Return the known symptoms that appear in a free-text description."""
+    text = text.lower()
+    found = []
+    # Longest names first, to match "painful menstruation" before "menstruation"
+    for symptom in sorted(symptoms, key=len, reverse=True):
+        pattern = r"\b" + re.escape(symptom.lower()) + r"\b"  # whole words only
+        if re.search(pattern, text):
+            found.append(symptom)
+            # Remove the match so it is not counted twice
+            text = re.sub(pattern, " ", text)
+    return found
+
+
+def symptoms_to_vector(found, symptoms):
+    """Encode the found symptoms as one 0/1 row, in the model's column order."""
+    found = set(found)
+    return np.array([[1 if symptom in found else 0 for symptom in symptoms]])
+
+
+def search(text, model=final_model, symptoms=model_symptoms, top_n=3):
+    """Print the symptoms found in `text` and the most likely disease groups."""
+    found = extract_symptoms(text, symptoms)
+    if not found:
+        print("No known symptom found. Try terms like 'cough' or 'headache'.")
+        return
+
+    proba = model.predict_proba(symptoms_to_vector(found, symptoms))[0]
+    best = np.argsort(proba)[::-1][:top_n]  # indices of the top probabilities
+
+    print(f"Symptoms found: {', '.join(found)}\n")
+    print("Most likely disease groups:")
+    for rank, i in enumerate(best, start=1):
+        group = GROUP_NAMES[model.classes_[i]]  # class number -> group name
+        print(f"  {rank}. {group:<28} {proba[i]:.0%}")
+```
+
+### Example
+
+```{python}
+#| label: search-example
+
+search("Recently I have been feeling unwell. I am feeling hot and cold, "
+       "with unpredictable menstruation and painful menstruation. "
+       "Sometimes I have insomnia.")
+```
+
+To try your own description, ask for the text with `input`:
+
+```{python}
+#| label: search-input
+
+search(input("Please describe your symptoms: "))
+```
+
+::: {.callout-tip title="Limits of this first version"}
+- Matching is **literal**: the user must use the dataset's symptom names. Synonyms
+  (*tired* for *fatigue*) or typos are missed.
+- The result is a **disease group**, not a diagnosis. It must not replace a doctor.
+- A next version could add fuzzy matching, or an autocomplete list of the 377 symptoms.
+:::
+
+## Conclusion
+
+We built a pipeline that predicts one of 14 disease groups from 377 binary
+symptoms. Grouping the diseases made the problem tractable. Among the three
+feature selection methods, Lasso gave the best results, and bagging trees was the
+best model overall, with about 90% accuracy in cross-validation.
+
+Next steps include tuning the models, testing other thresholds, splitting the
+`other` group, and making the symptom search bar interactive.
+
+::: {.thanks}
+Thank you for reading!
+:::
